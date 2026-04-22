@@ -1,12 +1,16 @@
+import re
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import netCDF4 as nc
+import xarray as xr
+import xugrid as xu
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib
 matplotlib.use("TkAgg")
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 import os
+import glob
 
 class QuickPlotApp:
     def __init__(self, root):
@@ -25,7 +29,7 @@ class QuickPlotApp:
         self.file_frame = ttk.Frame(self.root, padding="10")
         self.file_frame.pack(side=tk.TOP, fill=tk.X)
 
-        self.btn_open = ttk.Button(self.file_frame, text="Open File...", command=self.open_file)
+        self.btn_open = ttk.Button(self.file_frame, text="Open File(s)...", command=self.open_file)
         self.btn_open.pack(side=tk.LEFT, padx=5)
 
         self.lbl_filename = ttk.Label(self.file_frame, text="No file selected")
@@ -69,20 +73,46 @@ class QuickPlotApp:
         self.dim_vars = {}
 
     def open_file(self):
-        filepath = filedialog.askopenfilename(
-            title="Select Data File",
+        filepaths = filedialog.askopenfilenames(
+            title="Select Data File(s)",
             filetypes=(("NetCDF files", "*.nc"), ("All files", "*.*"))
         )
-        if filepath:
-            self.load_file(filepath)
+        if filepaths:
+            self.load_file(list(filepaths))
 
-    def load_file(self, filepath):
+    def load_file(self, filepaths):
         try:
-            if self.dataset:
-                self.dataset.close()
+            if self.dataset is not None:
+                 if hasattr(self.dataset, 'close'):
+                      self.dataset.close()
 
-            self.dataset = nc.Dataset(filepath, 'r')
-            self.lbl_filename.config(text=os.path.basename(filepath))
+            if len(filepaths) == 1:
+                fp = filepaths[0]
+                # Check if it looks like a partition file e.g. foo_0000_map.nc
+                match = re.search(r'_\d{4}_.*\.nc$', fp)
+                if match:
+                    base = fp[:match.start()]
+                    suffix = fp[match.start()+5:]
+                    pattern = f"{base}_*_{suffix}"
+                    # Find all matching files
+                    all_files = glob.glob(pattern)
+                    if len(all_files) > 1:
+                         answer = messagebox.askyesno("Multiple partitions found", f"Found {len(all_files)} partition files matching this pattern. Open all as a single dataset?")
+                         if answer:
+                             filepaths = all_files
+
+            if len(filepaths) > 1:
+                 # Load unstructured grid with xugrid
+                 self.dataset = xu.open_mfdataset(filepaths, engine="netcdf4")
+                 self.lbl_filename.config(text=f"Multiple files ({len(filepaths)})")
+            else:
+                 # Try loading as UGRID first
+                 try:
+                     self.dataset = xu.open_dataset(filepaths[0], engine="netcdf4")
+                 except Exception:
+                     # Fallback to standard xarray
+                     self.dataset = xr.open_dataset(filepaths[0], engine="netcdf4")
+                 self.lbl_filename.config(text=os.path.basename(filepaths[0]))
 
             self.variables = self.dataset.variables
 
@@ -109,7 +139,7 @@ class QuickPlotApp:
             widget.destroy()
         self.dim_vars.clear()
 
-        dims = self.current_var.dimensions
+        dims = self.current_var.dims
         shape = self.current_var.shape
 
         for i, (dim_name, dim_len) in enumerate(zip(dims, shape)):
@@ -120,21 +150,14 @@ class QuickPlotApp:
             lbl.pack(side=tk.LEFT)
 
             val_var = tk.StringVar(value="all")
-            if dim_name.lower() in ['time', 'layer', 'z'] and dim_len > 1:
-                 val_var.set("0")
+            if 'time' in dim_name.lower() or 'layer' in dim_name.lower() or 'z' in dim_name.lower():
+                if dim_len > 1:
+                    val_var.set("0")
 
             self.dim_vars[dim_name] = val_var
 
             entry = ttk.Entry(frame, textvariable=val_var, width=10)
             entry.pack(side=tk.LEFT, padx=5)
-
-    def _get_coordinate_data(self, dim_name):
-        if dim_name in self.variables:
-            return self.variables[dim_name][:]
-        for candidate in [f"{dim_name}x", f"{dim_name}y", f"x_{dim_name}", f"y_{dim_name}"]:
-            if candidate in self.variables:
-                return self.variables[candidate][:]
-        return None
 
     def plot_data(self):
         if self.current_var is None:
@@ -142,27 +165,24 @@ class QuickPlotApp:
             return
 
         try:
-            slices = []
-            dims = self.current_var.dimensions
-            shape = self.current_var.shape
-
-            plot_dims = []
+            selection_dict = {}
+            dims = self.current_var.dims
 
             for dim_name in dims:
                 val = self.dim_vars[dim_name].get()
-                if val.lower() == 'all' or val == ':':
-                    slices.append(slice(None))
-                    plot_dims.append(dim_name)
-                else:
+                if val.lower() != 'all' and val != ':':
                     try:
                         idx = int(val)
-                        slices.append(idx)
+                        selection_dict[dim_name] = idx
                     except ValueError:
                         messagebox.showerror("Error", f"Invalid slice for {dim_name}. Use an integer or 'all'.")
                         return
 
-            data_slice = self.current_var[tuple(slices)]
-            data_slice = np.squeeze(data_slice)
+            # Apply selection to the full data array (works for both xr.DataArray and xu.UgridDataArray)
+            data_slice = self.current_var.isel(**selection_dict)
+
+            # Squeeze out remaining singleton dimensions
+            data_slice = data_slice.squeeze()
 
             self.figure.clf()
             self.ax = self.figure.add_subplot(111)
@@ -173,57 +193,27 @@ class QuickPlotApp:
                 title += f" [{units}]"
 
             if data_slice.ndim == 1:
-                if not plot_dims:
-                    self.ax.plot(data_slice)
-                else:
-                    x_data = self._get_coordinate_data(plot_dims[0])
-                    if x_data is not None and len(x_data) == len(data_slice):
-                        self.ax.plot(x_data, data_slice)
-                        self.ax.set_xlabel(plot_dims[0])
-                    else:
-                        self.ax.plot(data_slice)
-                        self.ax.set_xlabel(plot_dims[0])
-
-                self.ax.set_title(title)
-                self.ax.set_ylabel(units)
+                 # Check if this is 1D spatial unstructured data or a simple timeseries
+                 if isinstance(data_slice, xu.UgridDataArray):
+                      # Plot the 1D UGRID data (e.g. 1D network)
+                      data_slice.ugrid.plot(ax=self.ax)
+                      self.ax.set_aspect("equal", "datalim")
+                 else:
+                      # Simple line plot
+                      data_slice.plot.line(ax=self.ax)
+                 self.ax.set_title(title)
 
             elif data_slice.ndim == 2:
-                x_dim, y_dim = plot_dims[-1], plot_dims[-2]
+                 if isinstance(data_slice, xu.UgridDataArray):
+                      # UGRID plotting handles everything!
+                      data_slice.ugrid.plot(ax=self.ax, cmap='jet')
+                      self.ax.set_aspect('equal', 'datalim')
+                 else:
+                      # Regular 2D mesh grid
+                      data_slice.plot.pcolormesh(ax=self.ax, cmap='jet')
+                      self.ax.set_aspect('equal', 'datalim')
 
-                coord_attrs = getattr(self.current_var, 'coordinates', '').split()
-                x_coord_data = None
-                y_coord_data = None
-
-                if len(coord_attrs) >= 2:
-                    lon_var = coord_attrs[0]
-                    lat_var = coord_attrs[1]
-                    if lon_var in self.variables and lat_var in self.variables:
-                        x_coord_data = self.variables[lon_var][:]
-                        y_coord_data = self.variables[lat_var][:]
-
-                if x_coord_data is None and y_coord_data is None:
-                    x_coord_data = self._get_coordinate_data(x_dim)
-                    y_coord_data = self._get_coordinate_data(y_dim)
-
-                if x_coord_data is not None and y_coord_data is not None:
-                     if x_coord_data.ndim == 1 and y_coord_data.ndim == 1:
-                          if len(x_coord_data) == data_slice.shape[1] and len(y_coord_data) == data_slice.shape[0]:
-                              mesh = self.ax.pcolormesh(x_coord_data, y_coord_data, data_slice, shading='auto', cmap='jet')
-                          else:
-                              mesh = self.ax.pcolormesh(data_slice, shading='auto', cmap='jet')
-                     elif x_coord_data.shape == data_slice.shape and y_coord_data.shape == data_slice.shape:
-                          mesh = self.ax.pcolormesh(x_coord_data, y_coord_data, data_slice, shading='auto', cmap='jet')
-                     else:
-                          mesh = self.ax.pcolormesh(data_slice, shading='auto', cmap='jet')
-                else:
-                     mesh = self.ax.pcolormesh(data_slice, shading='auto', cmap='jet')
-
-                self.ax.set_title(title)
-                if len(self.figure.axes) > 1:
-                    self.figure.delaxes(self.figure.axes[1])
-                cbar = plt.colorbar(mesh, ax=self.ax)
-                cbar.set_label(units)
-                self.ax.set_aspect('equal', 'datalim')
+                 self.ax.set_title(title)
 
             else:
                 messagebox.showwarning("Warning", f"Cannot plot data with {data_slice.ndim} dimensions.")
@@ -232,6 +222,8 @@ class QuickPlotApp:
             self.canvas.draw()
 
         except Exception as e:
+            import traceback
+            traceback.print_exc()
             messagebox.showerror("Error", f"Failed to plot data: {e}")
 
 if __name__ == "__main__":
